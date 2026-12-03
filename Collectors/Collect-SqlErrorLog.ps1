@@ -1,5 +1,9 @@
 [CmdletBinding()]
-param([string]$ConfigPath = '.\Config\SQLSentinel.config.json')
+param(
+    [string]$ConfigPath = '.\Config\SQLSentinel.config.json',
+    [string]$TargetInstanceName = '',
+    [ValidateRange(30, 600)][int]$QueryTimeoutSeconds = 60
+)
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
@@ -22,7 +26,7 @@ Set-DbatoolsConfig -FullName 'sql.connection.trustcert' -Value $true
 $config = Get-Content $ConfigPath -Raw | ConvertFrom-Json
 $CentralSqlInstance = [string]$config.CentralSqlInstance
 $CentralDatabase = [string]$config.CentralDatabase
-$QueryTimeout = 60
+$QueryTimeout = $QueryTimeoutSeconds
 $LookbackDays = 30
 
 $SqlCredential = $null
@@ -41,6 +45,7 @@ ORDER BY [InstanceName];
 "@ -QueryTimeout 30 -EnableException
 
 foreach ($instance in $instances) {
+    if ($TargetInstanceName -and [string]$instance.InstanceName -ine $TargetInstanceName) { continue }
     $InstanceId = [int]$instance.InstanceId
     $TargetInstance = [string]$instance.InstanceName
     $RowsCollected = 0
@@ -55,110 +60,142 @@ OUTPUT inserted.CollectionRunId
 VALUES (N'$CollectorName',$InstanceId,SYSDATETIME(),N'Running');
 "@
 
+        # Filter SQL ERRORLOG rows at source; avoid transferring entire error logs.
+        # Shutdown messages are searched across archives intersecting the trailing 30-day window.
+        # Today's severity/failure counts only scan archives overlapping today.
+        # This intentionally keeps the original nine metric definitions intact.
         $summary = Invoke-DbaQuery -SqlInstance $TargetInstance -SqlCredential $SqlCredential -Database master -Query @"
 SET NOCOUNT ON;
 
-DECLARE @Days int = $LookbackDays;
-DECLARE @StartDate datetime = DATEADD(DAY, -@Days, GETDATE());
+DECLARE @StartDate datetime = DATEADD(DAY, -$LookbackDays, GETDATE());
 DECLARE @Today datetime = CONVERT(date, GETDATE());
+DECLARE @LogNumber int;
+DECLARE @ShutdownCount bigint = 0;
+DECLARE @SystemShutdownCount bigint = 0;
+DECLARE @ServiceStopCount bigint = 0;
+DECLARE @SeverityCount bigint = 0;
+DECLARE @FailureCount bigint = 0;
 
 CREATE TABLE #Logs
 (
-    ArchiveNo int,
-    LogDate   datetime,
-    LogSize   bigint
+    [ArchiveNo] int NOT NULL,
+    [LogDate] datetime NOT NULL,
+    [LogSize] bigint NULL
 );
 
 INSERT INTO #Logs
-EXEC master.dbo.sp_enumerrorlogs;
+EXEC [master].[dbo].[sp_enumerrorlogs];
 
-CREATE TABLE #ErrorLog
+CREATE TABLE #Matches
 (
-    LogDate     datetime,
-    ProcessInfo nvarchar(50),
-    [Text]      nvarchar(max)
+    [LogDate] datetime,
+    [ProcessInfo] nvarchar(50),
+    [Text] nvarchar(max)
 );
 
-DECLARE @LogNumber int;
-
-DECLARE LogCursor CURSOR LOCAL FAST_FORWARD FOR
+-- Include the log already active when the 30-day window began.
+DECLARE [ShutdownCursor] CURSOR LOCAL FAST_FORWARD FOR
 SELECT [ArchiveNo]
 FROM #Logs
-WHERE [LogDate] >= DATEADD(DAY, -1, @StartDate)
-   OR [ArchiveNo] = 0;
+WHERE [LogDate] >= @StartDate
+   OR [ArchiveNo] = (
+        SELECT TOP (1) [ArchiveNo]
+        FROM #Logs
+        WHERE [LogDate] < @StartDate
+        ORDER BY [ArchiveNo] ASC
+   )
+ORDER BY [ArchiveNo];
 
-OPEN LogCursor;
-FETCH NEXT FROM LogCursor INTO @LogNumber;
+OPEN [ShutdownCursor];
+FETCH NEXT FROM [ShutdownCursor] INTO @LogNumber;
 
 WHILE @@FETCH_STATUS = 0
 BEGIN
-    INSERT INTO #ErrorLog
-    EXEC master.dbo.xp_readerrorlog @LogNumber, 1;
+    TRUNCATE TABLE #Matches;
 
-    FETCH NEXT FROM LogCursor INTO @LogNumber;
+    -- Both historical shutdown phrases contain 'terminating'.
+    INSERT INTO #Matches
+    EXEC [master].[dbo].[xp_readerrorlog]
+        @LogNumber, 1, N'terminating', NULL, @StartDate, NULL, N'asc';
+
+    SELECT
+        @SystemShutdownCount = @SystemShutdownCount
+            + COUNT_BIG(CASE WHEN [Text] LIKE N'%terminating because of a system shutdown%' THEN 1 END),
+        @ServiceStopCount = @ServiceStopCount
+            + COUNT_BIG(CASE WHEN [Text] LIKE N'%terminating in response to a ''stop'' request%' THEN 1 END),
+        @ShutdownCount = @ShutdownCount
+            + COUNT_BIG(CASE
+                WHEN [Text] LIKE N'%terminating because of a system shutdown%'
+                  OR [Text] LIKE N'%terminating in response to a ''stop'' request%'
+                THEN 1 END)
+    FROM #Matches
+    WHERE [LogDate] >= @StartDate;
+
+    FETCH NEXT FROM [ShutdownCursor] INTO @LogNumber;
 END;
 
-CLOSE LogCursor;
-DEALLOCATE LogCursor;
+CLOSE [ShutdownCursor];
+DEALLOCATE [ShutdownCursor];
 
-;WITH Events AS
-(
-    SELECT
-        [LogDate],
-        [Text],
-        [IsSystemShutdown] =
-            CASE WHEN [Text] LIKE N'%terminating because of a system shutdown%' THEN 1 ELSE 0 END,
-        [IsServiceStop] =
-            CASE WHEN [Text] LIKE N'%terminating in response to a ''stop'' request%' THEN 1 ELSE 0 END
-    FROM #ErrorLog
-    WHERE [LogDate] >= @StartDate
-)
+-- The previous archive may contain part of today if the log cycled today.
+DECLARE [TodayCursor] CURSOR LOCAL FAST_FORWARD FOR
+SELECT [ArchiveNo]
+FROM #Logs
+WHERE [LogDate] >= @Today
+   OR [ArchiveNo] = (
+        SELECT TOP (1) [ArchiveNo]
+        FROM #Logs
+        WHERE [LogDate] < @Today
+        ORDER BY [ArchiveNo] ASC
+   )
+ORDER BY [ArchiveNo];
+
+OPEN [TodayCursor];
+FETCH NEXT FROM [TodayCursor] INTO @LogNumber;
+
+WHILE @@FETCH_STATUS = 0
+BEGIN
+    TRUNCATE TABLE #Matches;
+    INSERT INTO #Matches
+    EXEC [master].[dbo].[xp_readerrorlog]
+        @LogNumber, 1, N'Severity', NULL, @Today, NULL, N'asc';
+
+    SELECT @SeverityCount = @SeverityCount + COUNT_BIG(*)
+    FROM #Matches
+    WHERE [LogDate] >= @Today AND [Text] LIKE N'%Severity%';
+
+    TRUNCATE TABLE #Matches;
+    INSERT INTO #Matches
+    EXEC [master].[dbo].[xp_readerrorlog]
+        @LogNumber, 1, N'fail', NULL, @Today, NULL, N'asc';
+
+    SELECT @FailureCount = @FailureCount + COUNT_BIG(*)
+    FROM #Matches
+    WHERE [LogDate] >= @Today AND [Text] LIKE N'%fail%';
+
+    FETCH NEXT FROM [TodayCursor] INTO @LogNumber;
+END;
+
+CLOSE [TodayCursor];
+DEALLOCATE [TodayCursor];
+
 SELECT
-    [CaptureTime] = SYSDATETIME(),
-    [SeverityEventsToday] =
-        (
-            SELECT COUNT_BIG(*)
-            FROM #ErrorLog
-            WHERE [LogDate] >= @Today
-              AND [Text] LIKE N'%Severity%'
-        ),
-    [FailureEventsToday] =
-        (
-            SELECT COUNT_BIG(*)
-            FROM #ErrorLog
-            WHERE [LogDate] >= @Today
-              AND [Text] LIKE N'%fail%'
-        ),
-    [SqlServerStartEpochSeconds] =
-        DATEDIFF_BIG
-        (
-            SECOND,
-            CONVERT(datetime2(0),'19700101'),
-            (SELECT [sqlserver_start_time] FROM sys.dm_os_sys_info)
-        ),
-    [ShutdownCount30Days] =
-        ISNULL(SUM(CASE WHEN [IsSystemShutdown] = 1 OR [IsServiceStop] = 1 THEN 1 ELSE 0 END), 0),
-    [SystemShutdownCount30Days] =
-        ISNULL(SUM([IsSystemShutdown]), 0),
-    [ServiceStopCount30Days] =
-        ISNULL(SUM([IsServiceStop]), 0),
-    [SqlUptimeHours] =
-        CONVERT(decimal(19,2),
-            DATEDIFF(MINUTE,
-                (SELECT [sqlserver_start_time] FROM sys.dm_os_sys_info),
-                SYSDATETIME()
-            ) / 60.0
-        ),
-    [DaysSinceLastRestart] =
-        CONVERT(decimal(19,2),
-            DATEDIFF(MINUTE,
-                (SELECT [sqlserver_start_time] FROM sys.dm_os_sys_info),
-                SYSDATETIME()
-            ) / 1440.0
-        )
-FROM Events;
+    SYSDATETIME() AS [CaptureTime],
+    @SeverityCount AS [SeverityEventsToday],
+    @FailureCount AS [FailureEventsToday],
+    DATEDIFF_BIG(SECOND, CONVERT(datetime2(0), '19700101'),
+        (SELECT [sqlserver_start_time] FROM [sys].[dm_os_sys_info])) AS [SqlServerStartEpochSeconds],
+    @ShutdownCount AS [ShutdownCount30Days],
+    @SystemShutdownCount AS [SystemShutdownCount30Days],
+    @ServiceStopCount AS [ServiceStopCount30Days],
+    CONVERT(decimal(19,2),
+        DATEDIFF(MINUTE, (SELECT [sqlserver_start_time] FROM [sys].[dm_os_sys_info]),
+            SYSDATETIME()) / 60.0) AS [SqlUptimeHours],
+    CONVERT(decimal(19,2),
+        DATEDIFF(MINUTE, (SELECT [sqlserver_start_time] FROM [sys].[dm_os_sys_info]),
+            SYSDATETIME()) / 1440.0) AS [DaysSinceLastRestart];
 
-DROP TABLE #ErrorLog;
+DROP TABLE #Matches;
 DROP TABLE #Logs;
 "@ -QueryTimeout $QueryTimeout -EnableException | Select-Object -First 1
 
